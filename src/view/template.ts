@@ -375,6 +375,35 @@ export const TEMPLATE = `<!DOCTYPE html>
             margin: 2px 0;
             width: 100%;
         }
+        
+        /* 右键菜单样式 */
+        .context-menu {
+            position: fixed;
+            background-color: var(--vscode-editor-background, #1e1e1e);
+            border: 1px solid var(--vscode-panel-border, #3e3e42);
+            border-radius: 4px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+            z-index: 1001;
+            min-width: 150px;
+        }
+        
+        .context-menu-item {
+            padding: 6px 12px;
+            cursor: pointer;
+            font-size: 12px;
+            color: var(--vscode-editor-foreground, #d4d4d4);
+            display: flex;
+            align-items: center;
+        }
+        
+        .context-menu-item:hover {
+            background-color: var(--vscode-list-hoverBackground, #2a2d2e);
+        }
+        
+        .context-menu-item i {
+            margin-right: 8px;
+            font-size: 12px;
+        }
     </style>
 </head>
 <body>
@@ -386,6 +415,13 @@ export const TEMPLATE = `<!DOCTYPE html>
         <ul id="references-list" class="references-list"></ul>
         <div class="actions-bar">
             <button id="show-storage-btn" class="action-btn">Show Storage Location</button>
+        </div>
+    </div>
+
+    <!-- 右键菜单 -->
+    <div id="context-menu" class="context-menu" style="display: none;">
+        <div class="context-menu-item" id="copy-uri-item">
+            <i>🔗</i>复制URI
         </div>
     </div>
 
@@ -485,6 +521,12 @@ export const TEMPLATE = `<!DOCTYPE html>
         const cancelAddGroupBtn = document.getElementById('cancel-add-group-btn');
         const createGroupBtn = document.getElementById('create-group-btn');
         const groupNameInput = document.getElementById('group-name-input');
+
+        // 右键菜单元素
+        const contextMenu = document.getElementById('context-menu');
+        const copyUriItem = document.getElementById('copy-uri-item');
+        const groupItem = document.getElementById('group-item');
+        let currentRightClickedId = null;
 
         // 关闭编辑弹窗
         function hideEditModal() {
@@ -602,6 +644,9 @@ export const TEMPLATE = `<!DOCTYPE html>
             if (e.target === addGroupModal) {
                 hideAddGroupModal();
             }
+            if (e.target !== contextMenu && !contextMenu.contains(e.target)) {
+                contextMenu.style.display = 'none';
+            }
         });
 
         // 按下Enter键保存，按下Escape键取消
@@ -618,6 +663,17 @@ export const TEMPLATE = `<!DOCTYPE html>
                 createGroupBtn.click();
             } else if (e.key === 'Escape') {
                 hideAddGroupModal();
+            }
+        });
+
+        // 右键菜单事件监听
+        copyUriItem.addEventListener('click', () => {
+            if (currentRightClickedId) {
+                vscode.postMessage({ 
+                    command: 'copyReferenceUri', 
+                    id: currentRightClickedId 
+                });
+                contextMenu.style.display = 'none';
             }
         });
 
@@ -748,6 +804,12 @@ export const TEMPLATE = `<!DOCTYPE html>
                 groupLi.addEventListener('dragenter', handleDragEnter);
                 groupLi.addEventListener('dragleave', handleDragLeave);
                 groupLi.addEventListener('drop', handleDrop);
+                
+                // 为分组内的引用项列表添加拖拽事件，用于分组内的排序
+                groupItemsUl.addEventListener('dragover', handleDragOverInGroup);
+                groupItemsUl.addEventListener('dragenter', handleDragEnter);
+                groupItemsUl.addEventListener('dragleave', handleDragLeave);
+                groupItemsUl.addEventListener('drop', handleDropInGroup);
             });
 
             // 渲染未分组的引用项
@@ -806,7 +868,10 @@ export const TEMPLATE = `<!DOCTYPE html>
             // 右键菜单
             li.addEventListener('contextmenu', (e) => {
                 e.preventDefault();
-                showGroupModal(reference.id);
+                currentRightClickedId = reference.id;
+                contextMenu.style.display = 'block';
+                contextMenu.style.left = e.pageX + 'px';
+                contextMenu.style.top = e.pageY + 'px';
             });
 
             // 创建标题元素
@@ -932,9 +997,28 @@ export const TEMPLATE = `<!DOCTYPE html>
             e.target.classList.remove('dragging');
         }
 
-        // 拖拽经过处理
+        // 拖拽进入处理
+        function handleDragEnter(e) {
+            if (e.dataTransfer.types.includes('text/x-reference-item') || e.dataTransfer.types.includes('text/x-group')) {
+                // 检查是否是分组元素
+                if (this.classList.contains('reference-group')) {
+                    this.classList.add('drag-over');
+                }
+                // 检查是否是分组内的引用项列表
+                else if (this.classList.contains('group-items')) {
+                    this.classList.add('drag-over');
+                }
+                // 检查是否是引用项元素
+                else if (this.classList.contains('reference-item')) {
+                    this.classList.add('drag-over');
+                }
+            }
+        }
+
+        // 拖拽经过处理（通用）
         function handleDragOver(e) {
             e.preventDefault();
+            e.stopPropagation(); // 阻止事件冒泡
             
             // 检查是否是引用项拖拽（排序）
             if (e.dataTransfer.types.includes('text/x-reference-item')) {
@@ -943,7 +1027,10 @@ export const TEMPLATE = `<!DOCTYPE html>
                 
                 // 如果目标元素是引用项，但不是被拖拽的元素本身
                 if (targetElement && targetElement.dataset.id !== draggedElementId) {
-                    // 添加排序指示线
+                    // 检查目标元素是否在分组内
+                    const groupItemsContainer = targetElement.closest('.group-items');
+                    
+                    // 直接调用排序指示线添加函数，它会自动插入到正确的父元素中
                     addSortIndicator(targetElement, e.clientY);
                 }
             }
@@ -962,7 +1049,28 @@ export const TEMPLATE = `<!DOCTYPE html>
             
             return false;
         }
-
+        
+        // 拖拽经过处理（分组内）
+        function handleDragOverInGroup(e) {
+            e.preventDefault();
+            e.stopPropagation(); // 阻止事件冒泡
+            
+            // 检查是否是引用项拖拽（排序）
+            if (e.dataTransfer.types.includes('text/x-reference-item')) {
+                const draggedElementId = e.dataTransfer.getData('text/x-reference-item');
+                const targetElement = e.target.closest('.reference-item');
+                
+                // 如果目标元素是引用项，且在当前分组内
+                if (targetElement && targetElement.dataset.id !== draggedElementId && 
+                    targetElement.closest('.group-items') === this) {
+                    // 直接调用排序指示线添加函数，它会自动插入到正确的父元素中
+                    addSortIndicator(targetElement, e.clientY);
+                }
+            }
+            
+            return false;
+        }
+        
         // 添加排序指示线
         function addSortIndicator(targetElement, clientY) {
             // 移除现有的指示线
@@ -1008,16 +1116,6 @@ export const TEMPLATE = `<!DOCTYPE html>
             return line;
         }
 
-        // 拖拽进入处理
-        function handleDragEnter(e) {
-            if (e.dataTransfer.types.includes('text/x-reference-item') || e.dataTransfer.types.includes('text/x-group')) {
-                // 检查是否是分组元素
-                if (this.classList.contains('reference-group')) {
-                    this.classList.add('drag-over');
-                }
-            }
-        }
-
         // 拖拽离开处理
         function handleDragLeave(e) {
             this.classList.remove('drag-over');
@@ -1041,6 +1139,48 @@ export const TEMPLATE = `<!DOCTYPE html>
                     id: referenceId, 
                     groupId: groupId 
                 });
+            }
+        }
+
+        // 拖拽到分组内部列表（分组内部排序）
+        function handleDropInGroup(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            
+            // 检查是否是引用项拖拽（排序操作）
+            if (e.dataTransfer.types.includes('text/x-reference-item')) {
+                const referenceId = e.dataTransfer.getData('text/x-reference-item');
+                
+                // 获取指示线元素来确定放置位置
+                const sortLine = document.querySelector('.sort-drag-line');
+                if (sortLine && sortLine.closest('.group-items')) {
+                    // 这是在分组内部进行排序
+                    const groupItemsContainer = sortLine.closest('.group-items');
+                    const groupItems = Array.from(groupItemsContainer.querySelectorAll('.reference-item'));
+                    
+                    // 找到指示线的位置
+                    const index = Array.prototype.indexOf.call(groupItemsContainer.children, sortLine);
+                    
+                    // 构建新的引用项顺序（仅针对当前分组内的项）
+                    const newReferenceOrder = [];
+                    groupItems.forEach(item => {
+                        if (item.dataset.id !== referenceId) {
+                            newReferenceOrder.push(item.dataset.id);
+                        }
+                    });
+                    
+                    // 插入被拖拽的引用项
+                    newReferenceOrder.splice(index, 0, referenceId);
+                    
+                    // 发送更新引用项顺序的消息到主进程
+                    vscode.postMessage({ 
+                        command: 'updateOrder', 
+                        order: newReferenceOrder 
+                    });
+                    
+                    // 清除指示线
+                    document.querySelectorAll('.sort-drag-line').forEach(el => el.remove());
+                }
             }
         }
 
@@ -1154,27 +1294,40 @@ export const TEMPLATE = `<!DOCTYPE html>
                 
                 // 获取指示线元素来确定放置位置
                 const sortLine = document.querySelector('.sort-drag-line');
-                if (sortLine && sortLine.parentNode.classList.contains('group-items')) {
+                
+                // 如果指示线在分组内，让handleDropInGroup处理，这里不再处理
+                if (sortLine && !sortLine.parentNode.classList.contains('group-items')) {
                     e.preventDefault();
                     
-                    // 获取当前分组中的所有引用项
-                    const groupItemsContainer = sortLine.parentNode;
-                    const groupItems = Array.from(groupItemsContainer.querySelectorAll('.reference-item'));
-                    const groupId = groupItemsContainer.closest('.reference-group').dataset.id;
+                    // 获取当前所有未分组的引用项
+                    const referenceList = document.getElementById('references-list');
+                    const ungroupedItems = Array.from(referenceList.querySelectorAll('.reference-item:not(.reference-group .reference-item)'));
                     
                     // 找到指示线的位置
-                    const index = Array.prototype.indexOf.call(groupItemsContainer.children, sortLine);
+                    const index = Array.prototype.indexOf.call(referenceList.children, sortLine);
+                    
+                    // 找到目标引用项应该插入的位置
+                    let targetIndex = index;
                     
                     // 构建新的引用项顺序
                     const newReferenceOrder = [];
-                    groupItems.forEach(item => {
+                    ungroupedItems.forEach(item => {
                         if (item.dataset.id !== referenceId) {
                             newReferenceOrder.push(item.dataset.id);
                         }
                     });
                     
                     // 插入被拖拽的引用项
-                    newReferenceOrder.splice(index, 0, referenceId);
+                    // 计算插入位置，需要排除非引用项元素（如指示线、分组等）
+                    let insertPosition = 0;
+                    for (let i = 0; i < index; i++) {
+                        const child = referenceList.children[i];
+                        if (child.classList.contains('reference-item') && !child.classList.contains('reference-group')) {
+                            insertPosition++;
+                        }
+                    }
+                    
+                    newReferenceOrder.splice(insertPosition, 0, referenceId);
                     
                     // 发送更新引用项顺序的消息到主进程
                     vscode.postMessage({ 
