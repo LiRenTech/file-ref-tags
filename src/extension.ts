@@ -205,44 +205,6 @@ class ReferenceDataManager {
 		return this.storagePath;
 	}
 	
-	// 检查是否为二进制文件
-	private isBinaryFile(filePath: string): boolean {
-		const binaryExtensions = new Set([
-			// 图片文件
-			'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.tif', 
-			'.raw', '.cr2', '.nef', '.orf', '.sr2', '.ico', '.psd', '.ai', '.eps',
-			
-			// 压缩文件
-			'.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.z', '.cab', 
-			'.arj', '.lzh', '.ace', '.jar', '.war', '.par', '.pkg', '.deb', '.rpm',
-			
-			// 可执行文件
-			'.exe', '.dll', '.so', '.dylib', '.app', '.bin', '.out', '.com', '.bat',
-			'.cmd', '.msi', '.sys', '.drv', '.obj', '.lib', '.o', '.a', '.elf',
-			
-			// 办公文档类型文件
-			'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', 
-			'.ods', '.odp', '.rtf', '.pages', '.numbers', '.key', '.xcf',
-			
-			// 字体类型文件
-			'.ttf', '.otf', '.woff', '.woff2', '.eot', '.fon', '.pcf', '.pfb', '.pfm',
-			
-			// 色彩文件
-			'.icc', '.icm', '.gam', '.vf', '.cub',
-			
-			// 打印文件
-			'.prn', '.ps', '.pcl', '.plp', '.spl', '.eps', '.ai', '.pxl',
-			
-			// 其他二进制文件
-			'.pk', '.o', '.obj', '.lib', '.dll', '.so', '.dylib', '.class', '.jar', 
-			'.war', '.ear', '.swf', '.dat', '.bin', '.dat', '.db', '.sqlite', '.bak',
-			'.tmp', '.cache', '.pref', '.sav', '.pak', '.unity3d', '.nib', '.xib'
-		]);
-		
-		const ext = path.extname(filePath).toLowerCase();
-		return binaryExtensions.has(ext);
-	}
-	
 	// 获取文件大小
 	private getFileSize(filePath: string): number {
 		try {
@@ -334,6 +296,15 @@ class ReferenceDataManager {
 			return { matchCount: 0 };
 		}
 		
+		// 获取工作区根路径
+		const workspaceFolders = vscode.workspace.workspaceFolders;
+		if (!workspaceFolders || workspaceFolders.length === 0) {
+			console.warn('警告：当前没有打开任何工作区');
+			return { matchCount: 0 };
+		}
+		
+		const workspaceRoot = workspaceFolders[0].uri.fsPath;
+		
 		// 首先尝试在目标文件路径中精确匹配
 		if (targetFilePath) {
 			try {
@@ -354,7 +325,6 @@ class ReferenceDataManager {
 				}
 			} catch (error) {
 				// 如果目标文件不存在或无法打开，继续尝试其他搜索方法
-				console.log(`目标文件不存在或无法打开: ${targetFilePath}`, error);
 			}
 			
 			// 在目标文件所在目录搜索同名文件
@@ -362,7 +332,7 @@ class ReferenceDataManager {
 			const targetFileName = path.basename(targetFilePath);
 			
 			try {
-				const dirFiles = await vscode.workspace.findFiles(`${targetDir.replace(/\\/g, '/')}/${targetFileName}`, '**/node_modules/**');
+				const dirFiles = await this.searchFilesInDirectory(targetDir, (fileName) => fileName === targetFileName);
 				
 				for (const file of dirFiles) {
 					if (this.isBinaryFile(file.fsPath)) {
@@ -393,14 +363,14 @@ class ReferenceDataManager {
 				console.error(`在目标目录中搜索失败: ${targetDir}`, error);
 			}
 			
-			// 尝试层级搜索：从目标文件所在目录开始，逐层向上搜索
-			const rootPath = path.parse(targetDir).root; // 获取盘符或根目录
+			// 尝试层级搜索：从目标文件所在目录开始，逐层向上搜索，但不超过工作区根目录
+			const rootPath = workspaceRoot; // 使用工作区根目录作为搜索上限
 			let currentDir = targetDir;
 			
 			// 已搜索过的目录集合，防止重复搜索
 			const searchedDirs = new Set<string>();
 			
-			while (currentDir !== rootPath && currentDir !== '.') {
+			while (currentDir.startsWith(rootPath) && currentDir !== '.') {
 				// 如果当前目录已搜索过，则跳过
 				if (searchedDirs.has(currentDir.toLowerCase())) {
 					const parentDir = path.dirname(currentDir);
@@ -415,8 +385,8 @@ class ReferenceDataManager {
 					// 记录当前目录为已搜索
 					searchedDirs.add(currentDir.toLowerCase());
 					
-					// 搜索当前目录下的所有文件（递归搜索）
-					const currentDirFiles = await vscode.workspace.findFiles(`${currentDir.replace(/\\/g, '/')}/**/*`, '**/node_modules/**`);
+					// 使用文件系统API搜索当前目录下的所有文件
+					const currentDirFiles = await this.searchFilesInDirectory(currentDir);
 					
 					// 按文件大小排序，从小到大
 					const sortedFiles = currentDirFiles.sort((a, b) => {
@@ -427,6 +397,7 @@ class ReferenceDataManager {
 					
 					// 过滤二进制文件并进行并行搜索
 					const textFiles = sortedFiles.filter(file => !this.isBinaryFile(file.fsPath));
+					
 					const result = await this.parallelSearchInFiles(snippet, textFiles);
 					
 					if (result.matchCount > 0) {
@@ -446,8 +417,8 @@ class ReferenceDataManager {
 			}
 		}
 		
-		// 如果层级搜索未找到，则进行全局搜索
-		const allFiles = await vscode.workspace.findFiles('**/*', '**/node_modules/**', 10000);
+		// 如果层级搜索未找到，则进行全局搜索（仅限工作区范围内）
+		const allFiles = await this.searchFilesInDirectory(workspaceRoot);
 		
 		// 按文件大小排序，从小到大
 		const sortedAllFiles = allFiles.sort((a, b) => {
@@ -458,7 +429,89 @@ class ReferenceDataManager {
 		
 		// 过滤二进制文件并进行并行搜索
 		const textFiles = sortedAllFiles.filter(file => !this.isBinaryFile(file.fsPath));
-		return await this.parallelSearchInFiles(snippet, textFiles);
+		
+		const result = await this.parallelSearchInFiles(snippet, textFiles);
+		
+		return result;
+	}
+	
+	// 使用文件系统API递归搜索目录中的文件
+	private async searchFilesInDirectory(dirPath: string, fileFilter?: (filename: string) => boolean): Promise<vscode.Uri[]> {
+		const files: vscode.Uri[] = [];
+		
+		try {
+			const items = fs.readdirSync(dirPath, { withFileTypes: true });
+			
+			for (const item of items) {
+				// 使用 path.join 确保跨平台路径兼容性
+				const fullPath = path.join(dirPath, item.name);
+				
+				if (item.isDirectory()) {
+					// 递归搜索子目录，但跳过node_modules和其他不需要的目录
+					if (item.name !== 'node_modules' && 
+						!item.name.startsWith('.') && 
+						!['dist', 'build', 'out', '.git', '.svn', 'target', 'node_modules', '__pycache__', '.vs', '.nuget'].includes(item.name)) {
+						
+						const subDirFiles = await this.searchFilesInDirectory(fullPath, fileFilter);
+						files.push(...subDirFiles);
+					}
+				} else if (item.isFile()) {
+					// 检查文件是否符合过滤条件
+					if (!fileFilter || fileFilter(item.name)) {
+						files.push(vscode.Uri.file(fullPath));
+					}
+				}
+			}
+		} catch (error) {
+			console.error(`无法读取目录: ${dirPath}`, error);
+		}
+		
+		return files;
+	}
+	
+	// 检查是否为二进制文件
+	private isBinaryFile(filePath: string): boolean {
+		const binaryExtensions = new Set([
+			// 图片文件
+			'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.tif', 
+			'.raw', '.cr2', '.nef', '.orf', '.sr2', '.ico', '.psd', '.ai', '.eps',
+			
+			// 压缩文件
+			'.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.z', '.cab', 
+			'.arj', '.lzh', '.ace', '.jar', '.war', '.par', '.pkg', '.deb', '.rpm',
+			
+			// 可执行文件
+			'.exe', '.dll', '.so', '.dylib', '.app', '.bin', '.out', '.com', '.bat',
+			'.cmd', '.msi', '.sys', '.drv', '.obj', '.lib', '.o', '.a', '.elf',
+			
+			// 办公文档类型文件
+			'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', 
+			'.ods', '.odp', '.rtf', '.pages', '.numbers', '.key', '.xcf',
+			
+			// 字体类型文件
+			'.ttf', '.otf', '.woff', '.woff2', '.eot', '.fon', '.pcf', '.pfb', '.pfm',
+			
+			// 色彩文件
+			'.icc', '.icm', '.gam', '.vf', '.cub',
+			
+			// 打印文件
+			'.prn', '.ps', '.pcl', '.plp', '.spl', '.eps', '.ai', '.pxl',
+			
+			// Visual Studio相关文件
+			'.suo',  // Visual Studio User Options file
+			
+			// 其他二进制文件
+			'.pk', '.o', '.obj', '.lib', '.dll', '.so', '.dylib', '.class', '.jar', 
+			'.war', '.ear', '.swf', '.dat', '.bin', '.dat', '.db', '.sqlite', '.bak',
+			'.tmp', '.cache', '.pref', '.sav', '.pak', '.unity3d', '.nib', '.xib',
+			
+			// 新增的二进制文件类型
+			'.px3',
+			'.xps',
+		]);
+		
+		const ext = path.extname(filePath).toLowerCase();
+		return binaryExtensions.has(ext);
 	}
 }
 
