@@ -162,6 +162,15 @@ export const TEMPLATE = `<!DOCTYPE html>
             background-color: rgba(0, 125, 74, 0.4);
             color: #77e0b0;
         }
+        .workspace-badge {
+            font-size: 9px;
+            padding: 1px 3px;
+            border-radius: 2px;
+            margin-left: 4px;
+            background-color: rgba(100, 100, 100, 0.3);
+            color: var(--vscode-descriptionForeground, #858585);
+            border: 1px solid rgba(150, 150, 150, 0.3);
+        }
         .reference-actions {
             position: absolute;
             right: 6px;
@@ -452,6 +461,7 @@ export const TEMPLATE = `<!DOCTYPE html>
         let currentEditingId = null;
         let currentGroupId = null; // 当前正在移动的引用项ID
         let expandedGroups = {}; // 记录展开/折叠状态
+        let workspaceInfo = null; // 工作区信息
 
         // 初始化
         vscode.postMessage({ command: 'getReferences' });
@@ -628,6 +638,7 @@ export const TEMPLATE = `<!DOCTYPE html>
                 case 'updateReferences':
                     references = message.references || [];
                     groups = message.groups || [];
+                    workspaceInfo = message.workspaceInfo || null;
                     renderReferences();
                     break;
             }
@@ -836,6 +847,32 @@ export const TEMPLATE = `<!DOCTYPE html>
             
             titleH3.textContent = reference.title;
             titleH3.appendChild(typeSpan);
+            
+            // 在多根工作区场景下，显示工作区标识
+            if (workspaceInfo && workspaceInfo.isMultiRoot && reference.workspaceId) {
+                const workspaceBadge = document.createElement('span');
+                workspaceBadge.className = 'workspace-badge';
+                
+                // 尝试找到工作区文件夹名称
+                let workspaceName = reference.workspaceId.substring(0, 8); // 默认显示ID前8位
+                
+                if (workspaceInfo.workspaceFolders) {
+                    // 将 Map 转换为数组进行遍历
+                    const foldersArray = Array.from(workspaceInfo.workspaceFolders);
+                    for (const [folderPath, folderId] of foldersArray) {
+                        if (folderId === reference.workspaceId) {
+                            // 提取文件夹名称
+                            const pathParts = folderPath.split(/[\\/]/);
+                            workspaceName = pathParts[pathParts.length - 1] || workspaceName;
+                            break;
+                        }
+                    }
+                }
+                
+                workspaceBadge.textContent = workspaceName;
+                workspaceBadge.title = 'Workspace: ' + reference.workspaceId;
+                titleH3.appendChild(workspaceBadge);
+            }
 
             // 创建操作栏
             const actionsDiv = document.createElement('div');

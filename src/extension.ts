@@ -5,66 +5,275 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { TEMPLATE } from './view/template';
 import { ReferenceItem, ReferenceGroup } from './types/referenct';
+import { WorkspaceManager } from './workspace/WorkspaceManager';
+import { StorageManager } from './storage/StorageManager';
+import { MigrationManager } from './migration/MigrationManager';
+import { ErrorHandler } from './utils/ErrorHandler';
+import { LRUCache } from './utils/LRUCache';
+
+// Module-level variable to store dataManager for cleanup
+let globalDataManager: ReferenceDataManager | null = null;
 
 // 数据管理类
 class ReferenceDataManager {
-	private references: ReferenceItem[] = [];
-	private groups: ReferenceGroup[] = []; // 新增：标签组数组
-	private storagePath: string;
+	private cache: LRUCache; // LRU 缓存
+	private currentWorkspaceId: string | null;
+	private storageManager: StorageManager;
+	private workspaceManager: WorkspaceManager;
+	private saveDebounceTimer: NodeJS.Timeout | null = null;
+	private readonly SAVE_DEBOUNCE_DELAY = 500; // 500ms 防抖延迟
+	private pendingSaves: Set<string> = new Set(); // 待保存的工作区ID
 
-	constructor(context: vscode.ExtensionContext) {
-		// 获取存储路径
-		if (context.storageUri) {
-			this.storagePath = path.join(context.storageUri?.fsPath, 'references.json');
-		} else { 
-			this.storagePath = path.join(context.globalStorageUri.fsPath, 'references.json');
-		}
-		// 确保存储目录存在
-		fs.mkdirSync(path.dirname(this.storagePath), { recursive: true });
-		// 加载数据
-		this.loadReferences();
+	constructor(
+		context: vscode.ExtensionContext,
+		workspaceManager: WorkspaceManager
+	) {
+		this.workspaceManager = workspaceManager;
+		this.storageManager = new StorageManager(context);
+		this.cache = new LRUCache(5); // 最多缓存 5 个工作区
+		this.currentWorkspaceId = this.workspaceManager.getCurrentWorkspaceId();
+
+		// 延迟加载：不在构造函数中加载数据，只在需要时加载
+		// 数据将在第一次访问时（getReferences/getGroups）或工作区切换时加载
+
+		// 监听工作区变化
+		this.workspaceManager.onWorkspaceChanged(async (workspaceId) => {
+			await this.switchWorkspace(workspaceId);
+		});
 	}
 
-	// 加载引用数据
-	private loadReferences(): void {
+	/**
+	 * 确保当前工作区的数据已加载
+	 * 实现延迟加载策略
+	 */
+	private async ensureCurrentWorkspaceLoaded(): Promise<void> {
+		const key = this.getWorkspaceKey(this.currentWorkspaceId);
+		if (!this.cache.has(key)) {
+			await this.loadCurrentWorkspaceData();
+		}
+	}
+
+	/**
+	 * 加载当前工作区的数据
+	 */
+	private async loadCurrentWorkspaceData(): Promise<void> {
 		try {
-			if (fs.existsSync(this.storagePath)) {
-				const data = fs.readFileSync(this.storagePath, 'utf8');
-				const parsedData = JSON.parse(data);
-				
-				// 如果解析的数据包含groups字段，则同时加载引用和分组
-				if (Array.isArray(parsedData.references) && Array.isArray(parsedData.groups)) {
-					this.references = parsedData.references;
-					this.groups = parsedData.groups;
-				} else {
-					// 向后兼容：如果数据格式是旧的数组格式
-					this.references = Array.isArray(parsedData) ? parsedData : [];
-					this.groups = [];
+			const data = await this.storageManager.loadWorkspaceData(this.currentWorkspaceId);
+			const key = this.getWorkspaceKey(this.currentWorkspaceId);
+			this.cache.set(key, data.references, data.groups);
+			ErrorHandler.logInfo('Current workspace data loaded', {
+				workspaceId: this.currentWorkspaceId,
+				referencesCount: data.references.length,
+				groupsCount: data.groups.length
+			});
+		} catch (error) {
+			ErrorHandler.handleError('Failed to load current workspace data', error, {
+				showUser: false,
+				context: { workspaceId: this.currentWorkspaceId }
+			});
+			// 加载失败时返回空列表
+			const key = this.getWorkspaceKey(this.currentWorkspaceId);
+			this.cache.set(key, [], []);
+		}
+	}
+
+	/**
+	 * 切换到指定工作区的数据上下文
+	 */
+	async switchWorkspace(workspaceId: string | null): Promise<void> {
+		try {
+			ErrorHandler.logInfo('Switching workspace', {
+				from: this.currentWorkspaceId,
+				to: workspaceId
+			});
+
+			// 立即保存所有待保存的数据
+			await this.flushPendingSaves();
+
+			// 保存当前工作区的数据
+			if (this.currentWorkspaceId !== null || workspaceId !== null) {
+				await this.saveCurrentWorkspaceData();
+			}
+
+			// 更新当前工作区ID
+			this.currentWorkspaceId = workspaceId;
+
+			// 加载新工作区的数据（如果尚未加载）
+			const key = this.getWorkspaceKey(workspaceId);
+			if (!this.cache.has(key)) {
+				try {
+					const data = await this.storageManager.loadWorkspaceData(workspaceId);
+					this.cache.set(key, data.references, data.groups);
+				} catch (error) {
+					ErrorHandler.handleError('Failed to load workspace data', error, {
+						showUser: false,
+						context: { workspaceId }
+					});
+					// 加载失败时返回空列表
+					this.cache.set(key, [], []);
 				}
 			}
 		} catch (error) {
-			console.error('Failed to load references:', error);
-			this.references = [];
-			this.groups = [];
+			ErrorHandler.handleError('Failed to switch workspace', error, {
+				showUser: true,
+				context: { workspaceId }
+			});
 		}
 	}
 
-	// 保存引用数据
-	private saveReferences(): void {
+	/**
+	 * 保存当前工作区的数据
+	 */
+	private async saveCurrentWorkspaceData(): Promise<void> {
 		try {
-			// 保存引用和分组数据
-			const dataToSave = {
-				references: this.references,
-				groups: this.groups
-			};
-			fs.writeFileSync(this.storagePath, JSON.stringify(dataToSave, null, 2), 'utf8');
+			const key = this.getWorkspaceKey(this.currentWorkspaceId);
+			const cacheData = this.cache.get(key);
+			const references = cacheData?.references || [];
+			const groups = cacheData?.groups || [];
+
+			await this.storageManager.saveWorkspaceData(this.currentWorkspaceId, {
+				references,
+				groups
+			});
 		} catch (error) {
-			console.error('Failed to save references:', error);
+			ErrorHandler.handleError('Failed to save current workspace data', error, {
+				showUser: true,
+				context: { workspaceId: this.currentWorkspaceId }
+			});
+			// 保存失败不应阻止其他操作，只记录错误
 		}
+	}
+
+	/**
+	 * 使用防抖机制保存当前工作区的数据
+	 * 合并短时间内的多次写入操作，减少磁盘 I/O
+	 */
+	private debouncedSaveCurrentWorkspaceData(): void {
+		// 将当前工作区添加到待保存集合（包括全局工作区）
+		this.pendingSaves.add(this.getWorkspaceKey(this.currentWorkspaceId));
+
+		// 清除之前的定时器
+		if (this.saveDebounceTimer) {
+			clearTimeout(this.saveDebounceTimer);
+		}
+
+		// 设置新的定时器
+		this.saveDebounceTimer = setTimeout(async () => {
+			// 保存所有待保存的工作区
+			const workspacesToSave = Array.from(this.pendingSaves);
+			this.pendingSaves.clear();
+
+			for (const workspaceKey of workspacesToSave) {
+				try {
+					const cacheData = this.cache.get(workspaceKey);
+					if (cacheData) {
+						const workspaceId = workspaceKey === '__global__' ? null : workspaceKey;
+						await this.storageManager.saveWorkspaceData(workspaceId, {
+							references: cacheData.references,
+							groups: cacheData.groups
+						});
+					}
+				} catch (error) {
+					ErrorHandler.handleError('Failed to save workspace data (debounced)', error, {
+						showUser: false,
+						context: { workspaceKey }
+					});
+				}
+			}
+
+			this.saveDebounceTimer = null;
+		}, this.SAVE_DEBOUNCE_DELAY);
+	}
+
+	/**
+	 * 立即保存所有待保存的数据（用于工作区切换或扩展停用）
+	 */
+	private async flushPendingSaves(): Promise<void> {
+		// 清除防抖定时器
+		if (this.saveDebounceTimer) {
+			clearTimeout(this.saveDebounceTimer);
+			this.saveDebounceTimer = null;
+		}
+
+		// 保存所有待保存的工作区
+		const workspacesToSave = Array.from(this.pendingSaves);
+		this.pendingSaves.clear();
+
+		for (const workspaceKey of workspacesToSave) {
+			try {
+				const cacheData = this.cache.get(workspaceKey);
+				if (cacheData) {
+					const workspaceId = workspaceKey === '__global__' ? null : workspaceKey;
+					await this.storageManager.saveWorkspaceData(workspaceId, {
+						references: cacheData.references,
+						groups: cacheData.groups
+					});
+				}
+			} catch (error) {
+				ErrorHandler.handleError('Failed to flush pending saves', error, {
+					showUser: false,
+					context: { workspaceKey }
+				});
+			}
+		}
+	}
+
+	/**
+	 * 获取工作区的键（用于 Map）
+	 */
+	private getWorkspaceKey(workspaceId: string | null): string {
+		return workspaceId || '__global__';
+	}
+
+	/**
+	 * 获取当前工作区的引用列表
+	 */
+	private getCurrentReferences(): ReferenceItem[] {
+		const key = this.getWorkspaceKey(this.currentWorkspaceId);
+		const cacheData = this.cache.get(key);
+		return cacheData?.references || [];
+	}
+
+	/**
+	 * 获取当前工作区的分组列表
+	 */
+	private getCurrentGroups(): ReferenceGroup[] {
+		const key = this.getWorkspaceKey(this.currentWorkspaceId);
+		const cacheData = this.cache.get(key);
+		return cacheData?.groups || [];
+	}
+
+	/**
+	 * 设置当前工作区的引用列表
+	 */
+	private setCurrentReferences(refs: ReferenceItem[]): void {
+		const key = this.getWorkspaceKey(this.currentWorkspaceId);
+		const cacheData = this.cache.get(key);
+		const groups = cacheData?.groups || [];
+		this.cache.set(key, refs, groups);
+	}
+
+	/**
+	 * 设置当前工作区的分组列表
+	 */
+	private setCurrentGroups(grps: ReferenceGroup[]): void {
+		const key = this.getWorkspaceKey(this.currentWorkspaceId);
+		const cacheData = this.cache.get(key);
+		const references = cacheData?.references || [];
+		this.cache.set(key, references, grps);
 	}
 
 	// 添加引用项
-	addReference(reference: Omit<ReferenceItem, 'id' | 'createdAt' | 'updatedAt'>): ReferenceItem {
+	async addReference(
+		reference: Omit<ReferenceItem, 'id' | 'createdAt' | 'updatedAt'>,
+		workspaceId?: string
+	): Promise<ReferenceItem> {
+		// 如果指定了工作区ID，确保该工作区已加载
+		const targetWorkspaceId = workspaceId !== undefined ? workspaceId : this.currentWorkspaceId;
+		if (targetWorkspaceId === this.currentWorkspaceId) {
+			await this.ensureCurrentWorkspaceLoaded();
+		}
+
 		const now = new Date().toISOString();
 		const newReference: ReferenceItem = {
 			...reference,
@@ -72,13 +281,35 @@ class ReferenceDataManager {
 			createdAt: now,
 			updatedAt: now
 		};
-		this.references.push(newReference);
-		this.saveReferences();
+
+		// 在多根工作区场景下，为引用添加 workspaceId 标识
+		if (this.isMultiRootWorkspace() && targetWorkspaceId) {
+			newReference.workspaceId = targetWorkspaceId;
+		}
+		
+		const key = this.getWorkspaceKey(targetWorkspaceId);
+		const cacheData = this.cache.get(key);
+		const refs = cacheData?.references || [];
+		const groups = cacheData?.groups || [];
+		refs.push(newReference);
+		this.cache.set(key, refs, groups);
+
+		// 只有在操作当前工作区时才保存
+		if (targetWorkspaceId === this.currentWorkspaceId) {
+			this.debouncedSaveCurrentWorkspaceData();
+		}
+
 		return newReference;
 	}
 
 	// 添加标签组
-	addGroup(name: string): ReferenceGroup {
+	async addGroup(name: string, workspaceId?: string): Promise<ReferenceGroup> {
+		// 如果指定了工作区ID，确保该工作区已加载
+		const targetWorkspaceId = workspaceId !== undefined ? workspaceId : this.currentWorkspaceId;
+		if (targetWorkspaceId === this.currentWorkspaceId) {
+			await this.ensureCurrentWorkspaceLoaded();
+		}
+
 		const now = new Date().toISOString();
 		const newGroup: ReferenceGroup = {
 			id: `group-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
@@ -86,69 +317,93 @@ class ReferenceDataManager {
 			createdAt: now,
 			updatedAt: now
 		};
-		this.groups.push(newGroup);
-		this.saveReferences();
+
+		// 如果指定了工作区ID，添加到该工作区；否则添加到当前工作区
+		const key = this.getWorkspaceKey(targetWorkspaceId);
+		const cacheData = this.cache.get(key);
+		const refs = cacheData?.references || [];
+		const grps = cacheData?.groups || [];
+		grps.push(newGroup);
+		this.cache.set(key, refs, grps);
+
+		// 只有在操作当前工作区时才保存
+		if (targetWorkspaceId === this.currentWorkspaceId) {
+			this.debouncedSaveCurrentWorkspaceData();
+		}
+
 		return newGroup;
 	}
 
 	// 获取所有引用项
-	getReferences(): ReferenceItem[] {
-		return [...this.references];
+	async getReferences(): Promise<ReferenceItem[]> {
+		await this.ensureCurrentWorkspaceLoaded();
+		return [...this.getCurrentReferences()];
 	}
 
 	// 获取所有标签组
-	getGroups(): ReferenceGroup[] {
-		return [...this.groups];
+	async getGroups(): Promise<ReferenceGroup[]> {
+		await this.ensureCurrentWorkspaceLoaded();
+		return [...this.getCurrentGroups()];
 	}
 
 	// 更新引用项顺序
-	updateOrder(newOrder: string[]): void {
+	async updateOrder(newOrder: string[]): Promise<void> {
+		await this.ensureCurrentWorkspaceLoaded();
+		const currentRefs = this.getCurrentReferences();
 		const newReferences: ReferenceItem[] = [];
 		newOrder.forEach(id => {
-			const ref = this.references.find(r => r.id === id);
+			const ref = currentRefs.find(r => r.id === id);
 			if (ref) {
 				newReferences.push(ref);
 			}
 		});
 		// 添加未在新顺序中的引用项
-		this.references.forEach(ref => {
+		currentRefs.forEach(ref => {
 			if (!newOrder.includes(ref.id)) {
 				newReferences.push(ref);
 			}
 		});
-		this.references = newReferences;
-		this.saveReferences();
+		this.setCurrentReferences(newReferences);
+		this.debouncedSaveCurrentWorkspaceData();
 	}
 
 	// 更新分组顺序
-	updateGroupOrder(newOrder: string[]): void {
+	async updateGroupOrder(newOrder: string[]): Promise<void> {
+		await this.ensureCurrentWorkspaceLoaded();
+		const currentGrps = this.getCurrentGroups();
 		const newGroups: ReferenceGroup[] = [];
 		newOrder.forEach(id => {
-			const group = this.groups.find(g => g.id === id);
+			const group = currentGrps.find(g => g.id === id);
 			if (group) {
 				newGroups.push(group);
 			}
 		});
 		// 添加未在新顺序中的分组
-		this.groups.forEach(group => {
+		currentGrps.forEach(group => {
 			if (!newOrder.includes(group.id)) {
 				newGroups.push(group);
 			}
 		});
-		this.groups = newGroups;
-		this.saveReferences();
+		this.setCurrentGroups(newGroups);
+		this.debouncedSaveCurrentWorkspaceData();
 	}
 
 	// 删除引用项
-	deleteReference(id: string): void {
-		this.references = this.references.filter(r => r.id !== id);
-		this.saveReferences();
+	async deleteReference(id: string): Promise<void> {
+		await this.ensureCurrentWorkspaceLoaded();
+		const currentRefs = this.getCurrentReferences();
+		this.setCurrentReferences(currentRefs.filter(r => r.id !== id));
+		this.debouncedSaveCurrentWorkspaceData();
 	}
 
 	// 删除标签组
-	deleteGroup(id: string): void {
+	async deleteGroup(id: string): Promise<void> {
+		await this.ensureCurrentWorkspaceLoaded();
+		const currentRefs = this.getCurrentReferences();
+		const currentGrps = this.getCurrentGroups();
+
 		// 移除引用项中对已删除组的引用，将它们改为无分组
-		this.references = this.references.map(ref => {
+		const updatedRefs = currentRefs.map(ref => {
 			if (ref.groupId === id) {
 				const updatedRef = { ...ref };
 				delete updatedRef.groupId;
@@ -156,34 +411,44 @@ class ReferenceDataManager {
 			}
 			return ref;
 		});
+		this.setCurrentReferences(updatedRefs);
+
 		// 删除组
-		this.groups = this.groups.filter(g => g.id !== id);
-		this.saveReferences();
+		this.setCurrentGroups(currentGrps.filter(g => g.id !== id));
+		this.debouncedSaveCurrentWorkspaceData();
 	}
 
 	// 更新引用项标题
-	updateReferenceTitle(id: string, title: string): void {
-		const reference = this.references.find(r => r.id === id);
+	async updateReferenceTitle(id: string, title: string): Promise<void> {
+		await this.ensureCurrentWorkspaceLoaded();
+		const currentRefs = this.getCurrentReferences();
+		const reference = currentRefs.find(r => r.id === id);
 		if (reference) {
 			reference.title = title;
 			reference.updatedAt = new Date().toISOString();
-			this.saveReferences();
+			this.setCurrentReferences(currentRefs);
+			this.debouncedSaveCurrentWorkspaceData();
 		}
 	}
 	
 	// 更新引用项目标文件路径
-	updateReferenceTargetFilePath(id: string, targetFilePath: string): void {
-		const reference = this.references.find(r => r.id === id);
+	async updateReferenceTargetFilePath(id: string, targetFilePath: string): Promise<void> {
+		await this.ensureCurrentWorkspaceLoaded();
+		const currentRefs = this.getCurrentReferences();
+		const reference = currentRefs.find(r => r.id === id);
 		if (reference) {
 			reference.targetFilePath = targetFilePath;
 			reference.updatedAt = new Date().toISOString();
-			this.saveReferences();
+			this.setCurrentReferences(currentRefs);
+			this.debouncedSaveCurrentWorkspaceData();
 		}
 	}
 
 	// 更新引用项的标签组
-	updateReferenceGroup(id: string, groupId: string | null): void {
-		const reference = this.references.find(r => r.id === id);
+	async updateReferenceGroup(id: string, groupId: string | null): Promise<void> {
+		await this.ensureCurrentWorkspaceLoaded();
+		const currentRefs = this.getCurrentReferences();
+		const reference = currentRefs.find(r => r.id === id);
 		if (reference) {
 			if (groupId) {
 				reference.groupId = groupId;
@@ -191,13 +456,71 @@ class ReferenceDataManager {
 				delete reference.groupId;
 			}
 			reference.updatedAt = new Date().toISOString();
-			this.saveReferences();
+			this.setCurrentReferences(currentRefs);
+			this.debouncedSaveCurrentWorkspaceData();
 		}
 	}
 
-	// 获取存储路径
+	/**
+	 * 清理指定工作区的缓存数据
+	 */
+	clearCache(workspaceId: string): void {
+		const key = this.getWorkspaceKey(workspaceId);
+		this.cache.delete(key);
+	}
+
+	/**
+	 * 检查是否为多根工作区
+	 */
+	private isMultiRootWorkspace(): boolean {
+		const workspaceFolders = vscode.workspace.workspaceFolders;
+		return workspaceFolders !== undefined && workspaceFolders.length > 1;
+	}
+
+	/**
+	 * 获取所有工作区文件夹的引用数据
+	 * 用于多根工作区场景
+	 */
+	getAllWorkspaceFolderReferences(): Map<string, ReferenceItem[]> {
+		const result = new Map<string, ReferenceItem[]>();
+		const folderIds = this.workspaceManager.getAllWorkspaceFolderIds();
+		
+		for (const [folderPath, folderId] of folderIds) {
+			const key = this.getWorkspaceKey(folderId);
+			const cacheData = this.cache.get(key);
+			const refs = cacheData?.references || [];
+			result.set(folderId, refs);
+		}
+		
+		return result;
+	}
+
+	/**
+	 * 为指定的工作区文件夹添加引用
+	 * 用于多根工作区场景
+	 */
+	addReferenceToFolder(
+		folderUri: vscode.Uri,
+		reference: Omit<ReferenceItem, 'id' | 'createdAt' | 'updatedAt'>
+	): Promise<ReferenceItem> {
+		const folderId = this.workspaceManager.getWorkspaceFolderId(folderUri);
+		return this.addReference(reference, folderId);
+	}
+
+	/**
+	 * 释放资源并保存所有待保存的数据
+	 */
+	async dispose(): Promise<void> {
+		await this.flushPendingSaves();
+	}
+
+	// 获取存储路径（用于向后兼容）
 	getStoragePath(): string {
-		return this.storagePath;
+		if (this.currentWorkspaceId) {
+			return this.storageManager.getWorkspaceStoragePath(this.currentWorkspaceId);
+		} else {
+			return this.storageManager.getGlobalStoragePath();
+		}
 	}
 }
 
@@ -205,9 +528,20 @@ class ReferenceDataManager {
 class FileRefTagsViewProvider implements vscode.WebviewViewProvider {
 	private _webviewView?: vscode.WebviewView;
 	private _dataManager: ReferenceDataManager;
+	private _workspaceManager: WorkspaceManager;
 
-	constructor(private readonly _extensionUri: vscode.Uri, dataManager: ReferenceDataManager) {
+	constructor(
+		private readonly _extensionUri: vscode.Uri,
+		dataManager: ReferenceDataManager,
+		workspaceManager: WorkspaceManager
+	) {
 		this._dataManager = dataManager;
+		this._workspaceManager = workspaceManager;
+
+		// 监听工作区变化，自动更新视图
+		this._workspaceManager.onWorkspaceChanged(() => {
+			this.notifyUpdate();
+		});
 	}
 
 	resolveWebviewView(
@@ -229,43 +563,43 @@ class FileRefTagsViewProvider implements vscode.WebviewViewProvider {
 
 		// Handle messages from the webview
 		webviewView.webview.onDidReceiveMessage(
-			message => {
+			async message => {
 				switch (message.command) {
 					case 'getReferences':
-						this._sendReferences();
+						await this._sendReferences();
 						return;
 					case 'updateOrder':
-						this._dataManager.updateOrder(message.order);
-						this._sendReferences();
+						await this._dataManager.updateOrder(message.order);
+						await this._sendReferences();
 						return;
 					case 'updateGroupOrder':
-						this._dataManager.updateGroupOrder(message.order);
-						this._sendReferences();
+						await this._dataManager.updateGroupOrder(message.order);
+						await this._sendReferences();
 						return;
 					case 'deleteReference':
-						this._dataManager.deleteReference(message.id);
-						this._sendReferences();
+						await this._dataManager.deleteReference(message.id);
+						await this._sendReferences();
 						return;
 					case 'jumpToReference':
-						this._jumpToReference(message.id);
+						await this._jumpToReference(message.id);
 						return;
 					case 'showStorageLocation':
-						this._showStorageLocation();
+						await this._showStorageLocation();
 						return;
 					case 'updateReferenceTitle':
-						this._dataManager.updateReferenceTitle(message.id, message.title);
-						this._sendReferences();
+						await this._dataManager.updateReferenceTitle(message.id, message.title);
+						await this._sendReferences();
 						return;
 					case 'addGroup':
-						this._addGroup(message.name);
+						await this._addGroup(message.name);
 						return;
 					case 'deleteGroup':
-						this._dataManager.deleteGroup(message.id);
-						this._sendReferences();
+						await this._dataManager.deleteGroup(message.id);
+						await this._sendReferences();
 						return;
 					case 'updateReferenceGroup':
-						this._dataManager.updateReferenceGroup(message.id, message.groupId);
-						this._sendReferences();
+						await this._dataManager.updateReferenceGroup(message.id, message.groupId);
+						await this._sendReferences();
 						return;
 				}
 			},
@@ -302,25 +636,36 @@ class FileRefTagsViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	// 发送引用数据到webview
-	private _sendReferences(): void {
+	private async _sendReferences(): Promise<void> {
 		if (this._webviewView) {
+			const workspaceFolders = vscode.workspace.workspaceFolders;
+			const isMultiRoot = workspaceFolders !== undefined && workspaceFolders.length > 1;
+			
+			// 获取工作区信息
+			const workspaceInfo = {
+				isMultiRoot,
+				currentWorkspaceId: this._workspaceManager.getCurrentWorkspaceId(),
+				workspaceFolders: isMultiRoot ? this._workspaceManager.getAllWorkspaceFolderIds() : undefined
+			};
+
 			this._webviewView.webview.postMessage({
 				command: 'updateReferences',
-				references: this._dataManager.getReferences(),
-				groups: this._dataManager.getGroups()
+				references: await this._dataManager.getReferences(),
+				groups: await this._dataManager.getGroups(),
+				workspaceInfo: workspaceInfo
 			});
 		}
 	}
 
 	// 添加标签组
-	private _addGroup(name: string): void {
-		this._dataManager.addGroup(name);
-		this._sendReferences();
+	private async _addGroup(name: string): Promise<void> {
+		await this._dataManager.addGroup(name);
+		await this._sendReferences();
 	}
 
 	// 跳转到引用位置
 	private async _jumpToReference(id: string): Promise<void> {
-		const references = this._dataManager.getReferences();
+		const references = await this._dataManager.getReferences();
 		const reference = references.find(r => r.id === id);
 		if (!reference) {
 			return;
@@ -374,8 +719,8 @@ class FileRefTagsViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	// 通知webview更新引用数据
-	notifyUpdate(): void {
-		this._sendReferences();
+	async notifyUpdate(): Promise<void> {
+		await this._sendReferences();
 	}
 
 	// 显示存储位置
@@ -575,20 +920,99 @@ class FileRefTagsViewProvider implements vscode.WebviewViewProvider {
 
 // This method is called when your extension is activated
 // Your extension is activated the very first time the command is executed
-export function activate(context: vscode.ExtensionContext) {
+export async function activate(context: vscode.ExtensionContext) {
+
+	// 初始化错误处理器
+	ErrorHandler.initialize();
+	ErrorHandler.logInfo('Extension "file-ref-tags" is activating');
 
 	// Use the console to output diagnostic information (console.log) and errors (console.error)
 	// This line of code will only be executed once when your extension is activated
 	console.log('Congratulations, your extension "file-ref-tags" is now active!');
 
-	// 初始化数据管理器
-	const dataManager = new ReferenceDataManager(context);
+	try {
+		// 初始化工作区管理器
+		const workspaceManager = new WorkspaceManager();
 
-	// 创建视图提供器
-	const webviewViewProvider = new FileRefTagsViewProvider(context.extensionUri, dataManager);
-	context.subscriptions.push(
-		vscode.window.registerWebviewViewProvider('file-ref-tags.list-view', webviewViewProvider)
-	);
+		// 初始化存储管理器
+		const storageManager = new StorageManager(context);
+
+		// 初始化迁移管理器
+		const migrationManager = new MigrationManager(context, storageManager);
+
+		// 检查并执行数据迁移（如果需要）
+		if (migrationManager.needsMigration()) {
+			ErrorHandler.logInfo('Detected legacy data, starting migration...');
+			
+			try {
+				const currentWorkspaceId = workspaceManager.getCurrentWorkspaceId();
+				const migrationResult = await migrationManager.migrate(currentWorkspaceId);
+				
+				if (migrationResult.success) {
+					vscode.window.showInformationMessage(
+						`数据迁移成功！已迁移 ${migrationResult.migratedCount} 个项目到当前工作区。`
+					);
+					ErrorHandler.logInfo('Migration completed successfully', migrationResult);
+				} else {
+					vscode.window.showWarningMessage(
+						`数据迁移失败：${migrationResult.errors.join(', ')}`
+					);
+					ErrorHandler.logError('Migration failed', new Error(migrationResult.errors.join(', ')));
+				}
+			} catch (error) {
+				ErrorHandler.handleError('Migration process error', error, {
+					showUser: true,
+					actions: [
+						{
+							title: '查看日志',
+							action: () => ErrorHandler.showOutputChannel()
+						}
+					]
+				});
+			}
+		}
+
+		// 初始化数据管理器
+		const dataManager = new ReferenceDataManager(context, workspaceManager);
+		globalDataManager = dataManager; // Store for cleanup in deactivate
+
+		// 创建视图提供器
+		const webviewViewProvider = new FileRefTagsViewProvider(context.extensionUri, dataManager, workspaceManager);
+		context.subscriptions.push(
+			vscode.window.registerWebviewViewProvider('file-ref-tags.list-view', webviewViewProvider)
+		);
+
+		// 注册工作区变化事件监听器
+		context.subscriptions.push(
+			vscode.workspace.onDidChangeWorkspaceFolders(async (event) => {
+				try {
+					ErrorHandler.logInfo('Workspace folders changed', {
+						added: event.added.length,
+						removed: event.removed.length
+					});
+
+					// 获取新的工作区ID
+					const newWorkspaceId = workspaceManager.getCurrentWorkspaceId();
+					
+					// 切换到新的工作区数据
+					await dataManager.switchWorkspace(newWorkspaceId);
+					
+					// 通知视图更新
+					webviewViewProvider.notifyUpdate();
+					
+					// 清理已移除工作区的缓存
+					for (const removed of event.removed) {
+						const removedId = workspaceManager.getWorkspaceFolderId(removed.uri);
+						dataManager.clearCache(removedId);
+						ErrorHandler.logInfo('Cleared cache for removed workspace', { workspaceId: removedId });
+					}
+				} catch (error) {
+					ErrorHandler.handleError('Failed to handle workspace folders change', error, {
+						showUser: true
+					});
+				}
+			})
+		);
 
 	// 注册处理URI的逻辑
 	const handleUri = async (uri: vscode.Uri) => {
@@ -837,14 +1261,14 @@ export function activate(context: vscode.ExtensionContext) {
 		const fileName = path.basename(filePath);
 
 		// 创建引用项
-		dataManager.addReference({
+		await dataManager.addReference({
 			type: 'file',
 			title: fileName,
 			filePath: filePath
 		});
 
 		// 通知webview更新
-		webviewViewProvider.notifyUpdate();
+		await webviewViewProvider.notifyUpdate();
 		vscode.window.showInformationMessage('已添加当前文件到面板');
 	});
 
@@ -874,7 +1298,7 @@ export function activate(context: vscode.ExtensionContext) {
 		const title = `${fileName}: ${snippetPreview}`;
 
 		// 创建引用项
-		dataManager.addReference({
+		await dataManager.addReference({
 			type: 'file-snippet',
 			title: title,
 			filePath: filePath,
@@ -882,7 +1306,7 @@ export function activate(context: vscode.ExtensionContext) {
 		});
 
 		// 通知webview更新
-		webviewViewProvider.notifyUpdate();
+		await webviewViewProvider.notifyUpdate();
 		vscode.window.showInformationMessage('已添加当前文件+选中片段到面板');
 	});
 
@@ -910,7 +1334,7 @@ export function activate(context: vscode.ExtensionContext) {
 		const title = snippet.substring(0, 50) + (snippet.length > 50 ? '...' : '');
 
 		// 直接创建引用项，不进行全局搜索，但记录当前文件路径
-		const newReference = dataManager.addReference({
+		const newReference = await dataManager.addReference({
 			type: 'global-snippet',
 			title: title,
 			snippet: snippet,
@@ -918,7 +1342,7 @@ export function activate(context: vscode.ExtensionContext) {
 		});
 
 		// 通知webview更新
-		webviewViewProvider.notifyUpdate();
+		await webviewViewProvider.notifyUpdate();
 		vscode.window.showInformationMessage('已添加当前选中的全局唯一片段到面板');
 	});
 
@@ -940,13 +1364,13 @@ export function activate(context: vscode.ExtensionContext) {
 
 		if (comment) {
 			// 创建引用项
-			dataManager.addReference({
+			await dataManager.addReference({
 				type: 'comment',
 				title: comment.trim()
 			});
 
 			// 通知webview更新
-			webviewViewProvider.notifyUpdate();
+			await webviewViewProvider.notifyUpdate();
 			vscode.window.showInformationMessage('已添加用户注释到面板');
 		}
 	});
@@ -969,9 +1393,9 @@ export function activate(context: vscode.ExtensionContext) {
 
 		if (groupName) {
 			// 创建分组
-			dataManager.addGroup(groupName.trim());
+			await dataManager.addGroup(groupName.trim());
 			// 通知webview更新
-			webviewViewProvider.notifyUpdate();
+			await webviewViewProvider.notifyUpdate();
 			vscode.window.showInformationMessage('已添加新分组');
 		}
 	});
@@ -1192,7 +1616,44 @@ export function activate(context: vscode.ExtensionContext) {
 	});
 
 	context.subscriptions.push(copyLinkWorkspacePathAndSnippetDisposable);
+
+	// 注册显示日志命令
+	const showLogsDisposable = vscode.commands.registerCommand('file-ref-tags.showLogs', () => {
+		ErrorHandler.showOutputChannel();
+	});
+
+	context.subscriptions.push(showLogsDisposable);
+
+		ErrorHandler.logInfo('Extension "file-ref-tags" activated successfully');
+		
+		// Return context for testing purposes
+		return { context };
+	} catch (error) {
+		ErrorHandler.handleError('Failed to activate extension', error, {
+			showUser: true,
+			actions: [
+				{
+					title: '查看日志',
+					action: () => ErrorHandler.showOutputChannel()
+				}
+			]
+		});
+		throw error; // Re-throw to let VSCode know activation failed
+	}
 }
 
 // This method is called when your extension is deactivated
-export function deactivate() { }
+export async function deactivate() {
+	ErrorHandler.logInfo('Extension "file-ref-tags" is deactivating');
+	
+	// Flush any pending saves before deactivation
+	if (globalDataManager) {
+		await globalDataManager.dispose();
+		globalDataManager = null;
+	}
+	
+	ErrorHandler.dispose();
+}
+
+// Export for testing
+export { ReferenceDataManager };
