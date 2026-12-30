@@ -3,6 +3,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
+import { buildVscodeLink, parseVscodeLinkQuery } from './utils/uriLink';
 import { TEMPLATE } from './view/template';
 import { ReferenceItem, ReferenceGroup } from './types/referenct';
 
@@ -593,10 +594,8 @@ export function activate(context: vscode.ExtensionContext) {
 	// 注册处理URI的逻辑
 	const handleUri = async (uri: vscode.Uri) => {
 		try {
-			// 解析URL查询参数
-			const query = new URLSearchParams(uri.query);
-			const filePath = query.get('filePath');
-			const snippet = query.get('snippet');
+			// 解析URL查询参数（兼容 snippetB64 及含 & 的旧版 snippet 参数）
+			const { filePath, snippet } = parseVscodeLinkQuery(uri.query);
 
 			// 确保至少有一个参数
 			if (!filePath && !snippet) {
@@ -981,18 +980,7 @@ export function activate(context: vscode.ExtensionContext) {
 	// 辅助函数：生成 vscode:// 链接
 	const generateVscodeLink = (filePath?: string, snippet?: string): string => {
 		const scheme = vscode.env.uriScheme || 'vscode';
-		const baseUrl = `${scheme}://lirentech.file-ref-tags`;
-		const params = new URLSearchParams();
-
-		if (filePath) {
-			params.append('filePath', filePath);
-		}
-		if (snippet) {
-			params.append('snippet', snippet);
-		}
-
-		const queryString = params.toString();
-		return queryString ? `${baseUrl}?${queryString}` : baseUrl;
+		return buildVscodeLink(scheme, filePath, snippet);
 	};
 
 	// 辅助函数：获取相对于工作区的路径
